@@ -4,6 +4,7 @@ import android.content.Context
 import com.google.gson.Gson
 import com.kaju.datawalkblue.data.api.OverpassApi
 import com.kaju.datawalkblue.data.api.OverpassApi.DataEstimation
+import com.kaju.datawalkblue.data.api.OverpassApi.RateLimitedException
 import com.kaju.datawalkblue.data.model.BoundingBox
 import com.kaju.datawalkblue.data.model.DownloadMode
 import com.kaju.datawalkblue.data.model.MapFeature
@@ -12,6 +13,7 @@ import com.kaju.datawalkblue.data.model.TileCoverage
 import com.kaju.datawalkblue.data.model.TilePlan
 import com.kaju.datawalkblue.data.model.WalkMapData
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -189,7 +191,7 @@ class MapRepository(private val context: Context) {
         val tiles = grid.map { cell ->
             val tileFile = File(mapsDir, tileFileName(cell))
             val isCachedByFile = tileFile.exists()
-            val isCachedByOther = cachedMaps.any { it.boundingBox.contains(cell) }
+            val isCachedByOther = cachedMaps.any { it.boundingBox.contains(cell) && hasAnyGeometryInBoundingBox(it, cell) }
             TileCoverage(
                 boundingBox = cell,
                 isCached = isCachedByFile || isCachedByOther
@@ -204,6 +206,13 @@ class MapRepository(private val context: Context) {
         )
     }
 
+    private fun hasAnyGeometryInBoundingBox(mapData: WalkMapData, boundingBox: BoundingBox): Boolean {
+        if (!mapData.boundingBox.intersects(boundingBox)) return false
+        if (mapData.buildings.isEmpty() && mapData.streets.isEmpty()) return false
+        return mapData.buildings.any { featureIntersectsBoundingBox(it, boundingBox) } ||
+            mapData.streets.any { featureIntersectsBoundingBox(it, boundingBox) }
+    }
+
     private suspend fun downloadMapTiled(boundingBox: BoundingBox, useCache: Boolean): Result<WalkMapData> = withContext(Dispatchers.IO) {
         val steps = chooseGridSteps(boundingBox)
         val grid = splitIntoGrid(boundingBox, steps = steps)
@@ -215,6 +224,11 @@ class MapRepository(private val context: Context) {
         }
 
         val pieces = mutableListOf<WalkMapData>()
+        val errors = mutableListOf<Throwable>()
+        var rateLimited: RateLimitedException? = null
+
+        // Keep requests gentle to reduce 429s.
+        val perTileDelayMs = 700L
 
         for (cell in grid) {
             if (useCache) {
@@ -232,16 +246,43 @@ class MapRepository(private val context: Context) {
                 }
             }
 
-            val cached = cachedMaps.firstOrNull { it.boundingBox.contains(cell) }
+            val cached = cachedMaps.firstOrNull { it.boundingBox.contains(cell) && hasAnyGeometryInBoundingBox(it, cell) }
             if (cached != null) {
                 pieces.add(clipToBoundingBox(cached, cell))
                 continue
             }
 
+            if (perTileDelayMs > 0) delay(perTileDelayMs)
+
             val downloaded = overpassApi.fetchMapData(cell)
-            val piece = downloaded.getOrElse { e -> return@withContext Result.failure(e) }
-            saveMapToFile(piece, tileFileName(cell))
-            pieces.add(piece)
+            downloaded.fold(
+                onSuccess = { piece ->
+                    saveMapToFile(piece, tileFileName(cell))
+                    pieces.add(piece)
+                },
+                onFailure = { e ->
+                    val rl = e as? RateLimitedException
+                    if (rl != null) {
+                        rateLimited = rl
+                        // Stop immediately so we don't hammer the API further.
+                        return@withContext Result.failure(
+                            RateLimitedException(
+                                retryAfterSeconds = rl.retryAfterSeconds,
+                                message = buildString {
+                                    append(rl.message ?: "Overpass API rate limit hit (HTTP 429).")
+                                    append(" Downloaded/satisfied ${pieces.size} / ${grid.size} tiles so far; progress is saved.")
+                                }
+                            )
+                        )
+                    }
+                    errors.add(e)
+                    // Continue: a single tile failure shouldn't invalidate already-downloaded tiles.
+                }
+            )
+        }
+
+        if (pieces.isEmpty() && errors.isNotEmpty()) {
+            return@withContext Result.failure(errors.first())
         }
 
         val buildings = pieces.flatMap { it.buildings }.distinctBy { it.id }

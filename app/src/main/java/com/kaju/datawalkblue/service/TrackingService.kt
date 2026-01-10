@@ -33,6 +33,7 @@ import com.kaju.datawalkblue.R
 import com.kaju.datawalkblue.data.DataWalkDatabase
 import com.kaju.datawalkblue.data.entity.DeviceDetectionEntity
 import com.kaju.datawalkblue.data.entity.LocationEntity
+import com.kaju.datawalkblue.data.preferences.CalibrationPreferences
 import com.kaju.datawalkblue.data.repository.DataWalkRepository
 import com.kaju.datawalkblue.data.repository.MapRepository
 import com.kaju.datawalkblue.data.model.UwbRangingData
@@ -87,6 +88,8 @@ class TrackingService : Service() {
     private var lastBearingDegrees: Double? = null
     private val recentSegmentBearings = ArrayDeque<Double>()
     private val segmentBearingWindowSize = 5
+
+    private val calibrationPreferences by lazy { CalibrationPreferences(this) }
 
     private val deviceDistanceEstimators = mutableMapOf<String, BluetoothDistanceEstimator>()
     private val sessionUniqueDeviceIds = mutableSetOf<String>()
@@ -620,7 +623,14 @@ class TrackingService : Service() {
             val rssi = result.rssi
             val txPower = result.txPower.takeIf { it != ScanResult.TX_POWER_NOT_PRESENT }
             val distanceEstimator = deviceDistanceEstimators.getOrPut(hashedId) { BluetoothDistanceEstimator() }
-            val estimate = distanceEstimator.estimate(rssi, txPower)
+            val estimate = distanceEstimator.estimate(
+                rssi = rssi,
+                txPower = txPower,
+                rssiAt1m = calibrationPreferences.distanceRssiAt1m,
+                pathLossExponent = calibrationPreferences.distancePathLossExponent,
+                processNoise = calibrationPreferences.kalmanProcessNoise,
+                measurementNoise = calibrationPreferences.kalmanMeasurementNoise
+            )
             val estimatedDistance = estimate.clampedDistanceMeters
 
             val locationId = currentLocationId ?: return

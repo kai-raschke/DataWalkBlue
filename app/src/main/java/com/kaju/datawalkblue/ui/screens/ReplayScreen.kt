@@ -9,6 +9,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -18,16 +19,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.dp
 import com.kaju.datawalkblue.data.entity.DeviceDetectionEntity
 import com.kaju.datawalkblue.data.entity.LocationEntity
 import com.kaju.datawalkblue.data.model.DeviceLocation
 import com.kaju.datawalkblue.data.model.WalkMapData
 import com.kaju.datawalkblue.ui.viewmodel.MainViewModel
+import com.kaju.datawalkblue.ui.util.applyZoomPanGesture
 import com.kaju.datawalkblue.util.BuildingSpatialIndex
 import com.kaju.datawalkblue.util.CollisionDetector
+import com.kaju.datawalkblue.util.EstimatorMode
 import com.kaju.datawalkblue.util.GeoUtils
 import com.kaju.datawalkblue.util.PolygonUtils
+import com.kaju.datawalkblue.util.estimation.DevicePositionEstimator
+import com.kaju.datawalkblue.util.estimation.DeviceRangeObservation
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,6 +71,9 @@ fun ReplayScreen(
 
     var showRuntime by remember { mutableStateOf(true) }
 
+    var replayEstimatorMode by remember { mutableStateOf(EstimatorMode.BASELINE) }
+    var showEstimatorMenu by remember { mutableStateOf(false) }
+
     LaunchedEffect(sessionId) {
         isLoading = true
         error = null
@@ -79,6 +88,7 @@ fun ReplayScreen(
             sessionEndTime = session?.endTime ?: locations.lastOrNull()?.timestamp
             progress = 1f
             selectedDeviceId = null
+            replayEstimatorMode = viewModel.estimatorMode.value
         } catch (e: Exception) {
             error = e.message ?: "Failed to load replay"
         } finally {
@@ -101,6 +111,21 @@ fun ReplayScreen(
 
     val sessionStart = sessionStartTime
     val sessionEnd = sessionEndTime
+
+    fun interpolateBearingDegrees(a: Float?, b: Float?, alpha: Double): Float? {
+        val aa = a?.toDouble()
+        val bb = b?.toDouble()
+        if (aa == null && bb == null) return null
+        if (aa == null) return b
+        if (bb == null) return a
+
+        // interpolate shortest arc on circle in degrees
+        var delta = (bb - aa) % 360.0
+        if (delta > 180.0) delta -= 360.0
+        if (delta < -180.0) delta += 360.0
+        val out = (aa + delta * alpha) % 360.0
+        return (if (out < 0.0) out + 360.0 else out).toFloat()
+    }
 
     fun formatRuntime(ms: Long): String {
         val totalSeconds = (ms / 1000).coerceAtLeast(0)
@@ -135,6 +160,7 @@ fun ReplayScreen(
         val lat = prev.latitude + (next.latitude - prev.latitude) * alpha
         val lon = prev.longitude + (next.longitude - prev.longitude) * alpha
         val accuracy = maxOf(prev.accuracy, next.accuracy)
+        val bearing = interpolateBearingDegrees(prev.bearing, next.bearing, alpha)
 
         return LocationEntity(
             timestamp = t,
@@ -144,7 +170,7 @@ fun ReplayScreen(
             accuracy = accuracy,
             altitude = null,
             speed = null,
-            bearing = null
+            bearing = bearing
         )
     }
 
@@ -199,39 +225,94 @@ fun ReplayScreen(
         return point to false
     }
 
-    val deviceLocations = remember(detectionsUpToNow, locationById) {
+    data class TimelineEntry(
+        val timestamp: Long,
+        val point: CollisionDetector.Point,
+        val isInBuilding: Boolean,
+        val confidence: Double?,
+        val rmsErrorMeters: Double?
+    )
+
+    fun createEstimator(mode: EstimatorMode): DevicePositionEstimator = viewModel.newEstimator(mode)
+
+    fun latestBefore(entries: List<TimelineEntry>, t: Long): TimelineEntry? {
+        if (entries.isEmpty()) return null
+        // entries are time-sorted
+        var lo = 0
+        var hi = entries.lastIndex
+        var best = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val ts = entries[mid].timestamp
+            if (ts <= t) {
+                best = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return if (best >= 0) entries[best] else null
+    }
+
+    // Precompute estimator output per device for this session + mode (cached by remember).
+    val estimatorTimelineByDevice = remember(detections, locationById, replayEstimatorMode, buildingIndex) {
+        val grouped = detections
+            .asSequence()
+            .filter { locationById.containsKey(it.locationId) }
+            .groupBy { it.hashedDeviceId }
+
+        grouped.mapValues { (deviceId, dets) ->
+            val estimator = createEstimator(replayEstimatorMode)
+            val sorted = dets.sortedBy { it.timestamp }
+            val timeline = ArrayList<TimelineEntry>(sorted.size)
+
+            for (det in sorted) {
+                val loc = locationById[det.locationId] ?: continue
+                if (!det.estimatedDistance.isFinite() || det.estimatedDistance <= 0.0) continue
+                val w = if (det.isBeyondMaxDistance) 0.2 else 1.0
+                val obs = DeviceRangeObservation(
+                    phoneLat = loc.latitude,
+                    phoneLon = loc.longitude,
+                    rangeMeters = det.estimatedDistance,
+                    timestampMs = det.timestamp,
+                    weight = w
+                )
+                val est = estimator.update(deviceId, obs) ?: continue
+                val snapped = snapToBuildings(est.point)
+                timeline.add(
+                    TimelineEntry(
+                        timestamp = det.timestamp,
+                        point = snapped.first,
+                        isInBuilding = snapped.second || det.hasCollision,
+                        confidence = est.confidence,
+                        rmsErrorMeters = est.rmsErrorMeters
+                    )
+                )
+            }
+
+            timeline
+        }
+    }
+
+    val deviceLocations = remember(detectionsUpToNow, locationById, estimatorTimelineByDevice, currentTime) {
+        val t = currentTime ?: return@remember emptyList()
+
         detectionsUpToNow
             .groupBy { it.hashedDeviceId }
             .mapNotNull { (hashedId, dets) ->
                 val latest = dets.maxByOrNull { it.timestamp } ?: return@mapNotNull null
                 val loc = locationById[latest.locationId] ?: return@mapNotNull null
 
-                val observations = dets
-                    .asSequence()
-                    .sortedByDescending { it.timestamp }
-                    .take(10)
-                    .mapNotNull { det ->
-                        val l = locationById[det.locationId] ?: return@mapNotNull null
-                        if (!det.estimatedDistance.isFinite() || det.estimatedDistance <= 0.0) return@mapNotNull null
-                        val weight = if (det.isBeyondMaxDistance) 0.2 else 1.0
-                        GeoUtils.RangeObservation(
-                            lat = l.latitude,
-                            lon = l.longitude,
-                            distanceMeters = det.estimatedDistance,
-                            weight = weight
-                        )
-                    }
-                    .toList()
+                val estimated = estimatorTimelineByDevice[hashedId]?.let { latestBefore(it, t) }
 
-                val fitted = GeoUtils.estimatePositionFromRanges(observations)
-                val point = fitted ?: GeoUtils.offsetByMeters(
+                val point = estimated?.point ?: GeoUtils.offsetByMeters(
                     lat = loc.latitude,
                     lon = loc.longitude,
                     distanceMeters = latest.estimatedDistance,
                     bearingDegrees = loc.bearing?.toDouble() ?: 0.0
                 )
 
-                val snapped = snapToBuildings(point)
+                val snapped = if (estimated != null) (estimated.point to estimated.isInBuilding) else snapToBuildings(point)
 
                 DeviceLocation(
                     hashedId = hashedId,
@@ -241,7 +322,10 @@ fun ReplayScreen(
                     lastSeen = latest.timestamp,
                     isInBuilding = snapped.second || latest.hasCollision,
                     isBeyondMaxDistance = latest.isBeyondMaxDistance,
-                    rawEstimatedDistance = latest.rawEstimatedDistance
+                    rawEstimatedDistance = latest.rawEstimatedDistance,
+                    estimatorMode = replayEstimatorMode,
+                    confidence = estimated?.confidence,
+                    rmsErrorMeters = estimated?.rmsErrorMeters
                 )
             }
     }
@@ -283,56 +367,17 @@ fun ReplayScreen(
         points
     }
 
-    val selectedFittedPath = remember(selectedDeviceId, detections, locationById, currentTime) {
+    val selectedFittedPath = remember(selectedDeviceId, estimatorTimelineByDevice, currentTime) {
         val selected = selectedDeviceId ?: return@remember null
         val t = currentTime ?: return@remember null
-
-        val selectedDets = detections
+        val entries = estimatorTimelineByDevice[selected].orEmpty()
+        val points = entries
             .asSequence()
-            .filter { it.hashedDeviceId == selected && it.timestamp <= t }
-            .sortedBy { it.timestamp }
+            .filter { it.timestamp <= t }
+            .map { it.point }
             .toList()
 
-        if (selectedDets.isEmpty()) return@remember null
-
-        val windowSize = 10
-        val fittedPoints = ArrayList<CollisionDetector.Point>(selectedDets.size)
-
-        for (i in selectedDets.indices) {
-            val windowStart = (i - (windowSize - 1)).coerceAtLeast(0)
-            val window = selectedDets.subList(windowStart, i + 1)
-
-            val observations = window.mapNotNull { det ->
-                val l = locationById[det.locationId] ?: return@mapNotNull null
-                if (!det.estimatedDistance.isFinite() || det.estimatedDistance <= 0.0) return@mapNotNull null
-                val weight = if (det.isBeyondMaxDistance) 0.2 else 1.0
-                GeoUtils.RangeObservation(
-                    lat = l.latitude,
-                    lon = l.longitude,
-                    distanceMeters = det.estimatedDistance,
-                    weight = weight
-                )
-            }
-
-            val loc = locationById[window.last().locationId]
-
-            val fitted = GeoUtils.estimatePositionFromRanges(observations)
-            val point = fitted ?: run {
-                val baseLoc = loc ?: return@run null
-                GeoUtils.offsetByMeters(
-                    lat = baseLoc.latitude,
-                    lon = baseLoc.longitude,
-                    distanceMeters = window.last().estimatedDistance,
-                    bearingDegrees = baseLoc.bearing?.toDouble() ?: 0.0
-                )
-            }
-
-            if (point != null) {
-                fittedPoints.add(snapToBuildings(point).first)
-            }
-        }
-
-        if (fittedPoints.size < 2) null else fittedPoints
+        if (points.size < 2) null else points
     }
 
     Scaffold(
@@ -372,6 +417,9 @@ fun ReplayScreen(
                     var scale by remember { mutableFloatStateOf(1f) }
                     var offsetX by remember { mutableFloatStateOf(0f) }
                     var offsetY by remember { mutableFloatStateOf(0f) }
+                    var viewportCenter by remember { mutableStateOf(Offset.Zero) }
+                    val minScale = 0.25f
+                    val maxScale = 50f
 
                     Box(
                         modifier = Modifier
@@ -382,11 +430,22 @@ fun ReplayScreen(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(Color(0xFFF5F5DC))
+                                .onSizeChanged { viewportCenter = Offset(it.width / 2f, it.height / 2f) }
                                 .pointerInput(Unit) {
-                                    detectTransformGestures { _, pan, zoom, _ ->
-                                        scale = (scale * zoom).coerceIn(0.5f, 10f)
-                                        offsetX += pan.x
-                                        offsetY += pan.y
+                                    detectTransformGestures { centroid, pan, zoom, _ ->
+                                        val (s, o) = applyZoomPanGesture(
+                                            oldScale = scale,
+                                            oldOffset = Offset(offsetX, offsetY),
+                                            centroid = centroid,
+                                            pan = pan,
+                                            zoom = zoom,
+                                            minScale = minScale,
+                                            maxScale = maxScale,
+                                            viewportCenter = viewportCenter
+                                        )
+                                        scale = s
+                                        offsetX = o.x
+                                        offsetY = o.y
                                     }
                                 }
                         ) {
@@ -402,6 +461,7 @@ fun ReplayScreen(
                                 showStreets = showStreets,
                                 showDevices = showDevices,
                                 showPath = showPath,
+                                compassBearing = currentLocation?.bearing ?: 0f,
                                 selectedDeviceId = selectedDeviceId,
                                 highlightPath = if (showSelectedFitted) selectedFittedPath else null,
                                 highlightPathSecondary = if (showSelectedRaw) selectedRawPath else null,
@@ -463,6 +523,63 @@ fun ReplayScreen(
                                     } else null,
                                     modifier = Modifier.weight(1f)
                                 )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(modifier = Modifier.weight(1f)) {
+                                    AssistChip(
+                                        onClick = { showEstimatorMenu = true },
+                                        label = {
+                                            Text(
+                                                when (replayEstimatorMode) {
+                                                    EstimatorMode.BASELINE -> "Mode: Baseline"
+                                                    EstimatorMode.EKF -> "Mode: EKF"
+                                                    EstimatorMode.PARTICLE -> "Mode: Particle"
+                                                }
+                                            )
+                                        },
+                                        leadingIcon = { Icon(Icons.Default.Tune, contentDescription = null) }
+                                    )
+
+                                    DropdownMenu(
+                                        expanded = showEstimatorMenu,
+                                        onDismissRequest = { showEstimatorMenu = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Baseline (LS + Kalman)") },
+                                            onClick = {
+                                                replayEstimatorMode = EstimatorMode.BASELINE
+                                                showEstimatorMenu = false
+                                            },
+                                            leadingIcon = if (replayEstimatorMode == EstimatorMode.BASELINE) {
+                                                { Icon(Icons.Default.Check, contentDescription = null) }
+                                            } else null
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("EKF") },
+                                            onClick = {
+                                                replayEstimatorMode = EstimatorMode.EKF
+                                                showEstimatorMenu = false
+                                            },
+                                            leadingIcon = if (replayEstimatorMode == EstimatorMode.EKF) {
+                                                { Icon(Icons.Default.Check, contentDescription = null) }
+                                            } else null
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Particle Filter") },
+                                            onClick = {
+                                                replayEstimatorMode = EstimatorMode.PARTICLE
+                                                showEstimatorMenu = false
+                                            },
+                                            leadingIcon = if (replayEstimatorMode == EstimatorMode.PARTICLE) {
+                                                { Icon(Icons.Default.Check, contentDescription = null) }
+                                            } else null
+                                        )
+                                    }
+                                }
                             }
 
                             Row(
@@ -538,7 +655,7 @@ fun ReplayScreen(
                                                         strokeWidth = 3f
                                                     )
                                                 }
-                                                Text("Fitted")
+                                                Text("Estimated")
                                             }
                                         },
                                         leadingIcon = if (showSelectedFitted) {

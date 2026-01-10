@@ -167,7 +167,10 @@ data class DeviceLocation(
     val uwbDistance: Float? = null,
     val uwbAzimuth: Float? = null,
     val uwbElevation: Float? = null,
-    val positionSource: PositionSource = PositionSource.RSSI_ONLY
+    val positionSource: PositionSource = PositionSource.RSSI_ONLY,
+    val estimatorMode: com.kaju.datawalkblue.util.EstimatorMode? = null,
+    val confidence: Double? = null,
+    val rmsErrorMeters: Double? = null
 )
 
 enum class PositionSource {

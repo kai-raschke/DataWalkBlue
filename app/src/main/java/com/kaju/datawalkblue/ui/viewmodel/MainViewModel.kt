@@ -23,13 +23,21 @@ import com.kaju.datawalkblue.data.model.PositionSource
 import com.kaju.datawalkblue.data.model.TilePlan
 import com.kaju.datawalkblue.data.model.UwbRangingData
 import com.kaju.datawalkblue.data.model.WalkMapData
+import com.kaju.datawalkblue.data.preferences.EstimationPreferences
+import com.kaju.datawalkblue.data.preferences.CalibrationPreferences
 import com.kaju.datawalkblue.data.repository.MapRepository
 import com.kaju.datawalkblue.data.api.OverpassApi.DataEstimation
 import com.kaju.datawalkblue.util.BuildingSpatialIndex
 import com.kaju.datawalkblue.util.CollisionDetector
+import com.kaju.datawalkblue.util.EstimatorMode
 import com.kaju.datawalkblue.util.GeoUtils
 import com.kaju.datawalkblue.util.PolygonUtils
 import com.kaju.datawalkblue.util.PositionFusion
+import com.kaju.datawalkblue.util.estimation.BaselineDevicePositionEstimator
+import com.kaju.datawalkblue.util.estimation.DevicePositionEstimator
+import com.kaju.datawalkblue.util.estimation.DeviceRangeObservation
+import com.kaju.datawalkblue.util.estimation.EkfDevicePositionEstimator
+import com.kaju.datawalkblue.util.estimation.ParticleDevicePositionEstimator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -45,13 +53,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = (application as DataWalkApplication).repository
     private val mapRepository = MapRepository(application)
     private val fusedLocationClient = LocationServices.getFusedLocationProviderClient(application)
+    private val estimationPreferences = EstimationPreferences(application)
+    private val calibrationPreferences = CalibrationPreferences(application)
 
     private var buildingSpatialIndex: BuildingSpatialIndex? = null
     private var activeSessionId: Long? = null
     private var lastExportedSessionId: Long? = null
 
     private val lastDevicePointById = mutableMapOf<String, com.kaju.datawalkblue.util.CollisionDetector.Point>()
-    private val deviceKalmanById = mutableMapOf<String, GeoUtils.LocalMetersKalmanFilter>()
+    private val _estimatorMode = MutableStateFlow(estimationPreferences.estimatorMode)
+    val estimatorMode: StateFlow<EstimatorMode> = _estimatorMode
+
+    private var devicePositionEstimator: DevicePositionEstimator = createEstimator(_estimatorMode.value)
     
     private val _uwbRangingData = MutableStateFlow<Map<String, UwbRangingData>>(emptyMap())
     val uwbRangingData: StateFlow<Map<String, UwbRangingData>> = _uwbRangingData
@@ -93,6 +106,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     
     private val _deviceLocations = MutableStateFlow<List<DeviceLocation>>(emptyList())
     val deviceLocations: StateFlow<List<DeviceLocation>> = _deviceLocations
+
+    private val lastProcessedDetectionTimestampByDevice = mutableMapOf<String, Long>()
     
     init {
         viewModelScope.launch {
@@ -127,6 +142,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     
     fun updateUwbCapableDevices(ids: Set<String>) {
         uwbCapableDevices = ids
+    }
+
+    fun setEstimatorMode(mode: EstimatorMode) {
+        if (_estimatorMode.value == mode) return
+        estimationPreferences.estimatorMode = mode
+        _estimatorMode.value = mode
+        devicePositionEstimator = createEstimator(mode)
+        lastProcessedDetectionTimestampByDevice.clear()
+        lastDevicePointById.clear()
+        viewModelScope.launch {
+            updateDeviceLocations(recentDetections.value)
+        }
     }
     
     fun isDeviceUwbCapable(hashedDeviceId: String): Boolean {
@@ -189,31 +216,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val loc = locationById[det.locationId] ?: return@mapNotNull null
                         if (!det.estimatedDistance.isFinite() || det.estimatedDistance <= 0.0) return@mapNotNull null
                         val weight = if (det.isBeyondMaxDistance) 0.2 else 1.0
-                        GeoUtils.RangeObservation(
-                            lat = loc.latitude,
-                            lon = loc.longitude,
-                            distanceMeters = det.estimatedDistance,
+                        DeviceRangeObservation(
+                            phoneLat = loc.latitude,
+                            phoneLon = loc.longitude,
+                            rangeMeters = det.estimatedDistance,
+                            timestampMs = det.timestamp,
                             weight = weight
                         )
                     }
+                    .sortedBy { it.timestampMs }
 
-                val fittedPoint = GeoUtils.estimatePositionFromRanges(observations)
-                val twoRangePoint = if (fittedPoint == null && observations.size == 2) {
-                    GeoUtils.estimatePositionFromTwoRanges(observations, hint = lastPoint)
-                } else null
-
-                val rssiEstimatedPoint = fittedPoint
-                    ?: twoRangePoint
-                    ?: lastPoint
-                    ?: run {
-                        val bearing = latestLocation.bearing?.toDouble() ?: 0.0
-                        GeoUtils.offsetByMeters(
-                            lat = latestLocation.latitude,
-                            lon = latestLocation.longitude,
-                            distanceMeters = latestDetection.estimatedDistance,
-                            bearingDegrees = bearing
-                        )
+                val lastProcessedTs = lastProcessedDetectionTimestampByDevice[hashedId] ?: 0L
+                val newObservations = observations.filter { it.timestampMs > lastProcessedTs }
+                val estimate = if (newObservations.isNotEmpty()) {
+                    var last: com.kaju.datawalkblue.util.estimation.DeviceEstimate? = null
+                    for (obs in newObservations) {
+                        last = devicePositionEstimator.update(hashedId, obs) ?: last
                     }
+                    lastProcessedDetectionTimestampByDevice[hashedId] = newObservations.last().timestampMs
+                    last
+                } else {
+                    devicePositionEstimator.getLastEstimate(hashedId)
+                }
+
+                val rssiEstimatedPoint = estimate?.point
+                    ?: lastPoint
+                    ?: GeoUtils.offsetByMeters(
+                        lat = latestLocation.latitude,
+                        lon = latestLocation.longitude,
+                        distanceMeters = latestDetection.estimatedDistance,
+                        bearingDegrees = latestLocation.bearing?.toDouble() ?: 0.0
+                    )
 
                 val (estimatedPoint, positionSource) = if (uwbData != null && uwbData.hasValidDistance) {
                     val fusedPosition = PositionFusion.fusePositionWithUwb(
@@ -233,18 +266,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     rssiEstimatedPoint to PositionSource.RSSI_ONLY
                 }
 
-                val kalman = deviceKalmanById.getOrPut(hashedId) {
-                    GeoUtils.LocalMetersKalmanFilter(
-                        originLat = estimatedPoint.lat,
-                        originLon = estimatedPoint.lon,
-                        processNoise = 1.0,
-                        measurementNoise = 25.0
-                    )
-                }
-                val smoothedPoint = kalman.filter(estimatedPoint)
-
                 val index = buildingSpatialIndex
-                var finalPoint = smoothedPoint
+                var finalPoint = estimatedPoint
                 var isInBuilding = false
 
                 if (index != null) {
@@ -275,13 +298,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     uwbDistance = uwbData?.distance,
                     uwbAzimuth = uwbData?.azimuth,
                     uwbElevation = uwbData?.elevation,
-                    positionSource = positionSource
+                    positionSource = positionSource,
+                    estimatorMode = estimate?.mode,
+                    confidence = estimate?.confidence,
+                    rmsErrorMeters = estimate?.rmsErrorMeters
                 )
             } else null
         }.filterNotNull()
         
         _deviceLocations.value = locations
     }
+
+    private fun createEstimator(mode: EstimatorMode): DevicePositionEstimator {
+        return when (mode) {
+            EstimatorMode.BASELINE -> BaselineDevicePositionEstimator()
+            EstimatorMode.EKF -> EkfDevicePositionEstimator(
+                processNoisePosition = calibrationPreferences.ekfProcessNoisePosition,
+                processNoiseVelocity = calibrationPreferences.ekfProcessNoiseVelocity,
+                measurementNoise = calibrationPreferences.ekfMeasurementNoise,
+                maxVelocity = calibrationPreferences.ekfMaxVelocity,
+                adaptiveNoiseAlpha = if (calibrationPreferences.autoEkfMeasurementNoise) 0.10 else 0.0,
+                adaptiveNoiseClamp = if (calibrationPreferences.autoEkfMeasurementNoise) 2.5 else 1.0
+            )
+            EstimatorMode.PARTICLE -> ParticleDevicePositionEstimator(
+                particleCount = calibrationPreferences.particleCount,
+                particleProcessNoise = calibrationPreferences.particleProcessNoise,
+                particleVelocityBound = calibrationPreferences.particleVelocityBound,
+                resampleThresholdFraction = calibrationPreferences.particleResampleThreshold,
+                measurementNoise = calibrationPreferences.ekfMeasurementNoise
+            )
+        }
+    }
+
+    /**
+     * Creates a fresh estimator instance for ad-hoc/offline use (e.g. replay),
+     * using the current global calibration parameters.
+     */
+    fun newEstimator(mode: EstimatorMode): DevicePositionEstimator = createEstimator(mode)
     
     fun setTrackingState(isTracking: Boolean) {
         _isTracking.value = isTracking

@@ -29,6 +29,7 @@ import com.kaju.datawalkblue.ui.viewmodel.CalibrationViewModel
 import com.kaju.datawalkblue.ui.viewmodel.CalibrationViewModelFactory
 import com.kaju.datawalkblue.ui.viewmodel.MainViewModel
 import com.kaju.datawalkblue.data.model.DownloadMode
+import com.kaju.datawalkblue.util.HeadingProvider
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -36,6 +37,8 @@ class MainActivity : ComponentActivity() {
     private var _trackingService = mutableStateOf<TrackingService?>(null)
     private var _permissionRefreshTick = mutableStateOf(0)
     private var serviceBound = false
+    private var headingProvider: HeadingProvider? = null
+    private var _compassBearing = mutableStateOf(0f)
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -87,13 +90,15 @@ class MainActivity : ComponentActivity() {
                 val viewModel: MainViewModel = viewModel()
                 val trackingService by _trackingService
                 val permissionRefreshTick by _permissionRefreshTick
+                val compassBearing by _compassBearing
                 DataWalkApp(
                     viewModel = viewModel,
                     onRequestPermissions = { requestPermissions() },
                     onStartTracking = { startTracking() },
                     onStopTracking = { stopTracking() },
                     trackingService = trackingService,
-                    permissionRefreshTick = permissionRefreshTick
+                    permissionRefreshTick = permissionRefreshTick,
+                    compassBearing = compassBearing
                 )
             }
         }
@@ -104,10 +109,18 @@ class MainActivity : ComponentActivity() {
         Intent(this, TrackingService::class.java).also { intent ->
             bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
         }
+
+        if (headingProvider == null) {
+            headingProvider = HeadingProvider(this)
+        }
+        headingProvider?.start { headingDeg ->
+            _compassBearing.value = headingDeg
+        }
     }
 
     override fun onStop() {
         super.onStop()
+        headingProvider?.stop()
         if (serviceBound) {
             unbindService(serviceConnection)
             serviceBound = false
@@ -170,7 +183,8 @@ fun DataWalkApp(
     onStartTracking: () -> Unit,
     onStopTracking: () -> Unit,
     trackingService: TrackingService?,
-    permissionRefreshTick: Int
+    permissionRefreshTick: Int,
+    compassBearing: Float
 ) {
     val navController = rememberNavController()
     
@@ -187,6 +201,7 @@ fun DataWalkApp(
     val mapData by viewModel.mapData.collectAsState()
     val mapCacheInfo by viewModel.mapCacheInfo.collectAsState()
     val deviceLocations by viewModel.deviceLocations.collectAsState()
+    val estimatorMode by viewModel.estimatorMode.collectAsState()
 
     val trackingState by trackingService?.trackingState?.collectAsState() 
         ?: remember { mutableStateOf(TrackingService.TrackingState()) }
@@ -214,6 +229,11 @@ fun DataWalkApp(
 
     LaunchedEffect(uwbCapableDeviceIds) {
         viewModel.updateUwbCapableDevices(uwbCapableDeviceIds)
+    }
+
+    LaunchedEffect(compassBearing, trackingService) {
+        viewModel.updateCompassBearing(compassBearing)
+        trackingService?.updateCompassBearing(compassBearing)
     }
 
     LaunchedEffect(permissionRefreshTick) {
@@ -312,6 +332,9 @@ fun DataWalkApp(
                 currentLocation = serviceCurrentLocation ?: currentLocation,
                 deviceLocations = deviceLocations,
                 locationHistory = sessionLocations,
+                estimatorMode = estimatorMode,
+                onEstimatorModeChanged = { mode -> viewModel.setEstimatorMode(mode) },
+                compassBearing = compassBearing,
                 onNavigateBack = { navController.popBackStack() }
             )
         }
@@ -370,6 +393,8 @@ fun DataWalkApp(
                 deviceCount = recentDetections.size,
                 hasMapData = mapData != null,
                 mapCacheInfo = mapCacheInfo,
+                estimatorMode = estimatorMode,
+                onEstimatorModeChanged = { mode -> viewModel.setEstimatorMode(mode) },
                 onDeleteAllData = { viewModel.deleteAllData() },
                 onDeleteOldData = { days -> viewModel.deleteOldData(days) },
                 onClearMapData = { viewModel.clearMapData() },
@@ -385,38 +410,169 @@ fun DataWalkApp(
             )
 
             val isScanning by calibrationViewModel.isScanning.collectAsState()
+            val isLiveTracking by calibrationViewModel.isLiveTracking.collectAsState()
             val scannedDevices by calibrationViewModel.scannedDevices.collectAsState()
             val selectedDevice by calibrationViewModel.selectedDevice.collectAsState()
+            val selectedMode by calibrationViewModel.selectedMode.collectAsState()
+            val phoneLocation by calibrationViewModel.phoneLocation.collectAsState()
+            val baselineEstimate by calibrationViewModel.baselineEstimate.collectAsState()
+            val ekfEstimate by calibrationViewModel.ekfEstimate.collectAsState()
+            val particleEstimate by calibrationViewModel.particleEstimate.collectAsState()
+            val metrics by calibrationViewModel.metrics.collectAsState()
             val calibrationDistance by calibrationViewModel.calibrationDistance.collectAsState()
             val kalmanProcessNoise by calibrationViewModel.kalmanProcessNoise.collectAsState()
             val kalmanMeasurementNoise by calibrationViewModel.kalmanMeasurementNoise.collectAsState()
+            val autoRssiMeasurementNoise by calibrationViewModel.autoRssiMeasurementNoise.collectAsState()
             val distanceRssiAt1m by calibrationViewModel.distanceRssiAt1m.collectAsState()
             val distancePathLossExponent by calibrationViewModel.distancePathLossExponent.collectAsState()
+            val ekfProcessNoisePosition by calibrationViewModel.ekfProcessNoisePosition.collectAsState()
+            val ekfProcessNoiseVelocity by calibrationViewModel.ekfProcessNoiseVelocity.collectAsState()
+            val ekfMeasurementNoise by calibrationViewModel.ekfMeasurementNoise.collectAsState()
+            val autoEkfMeasurementNoise by calibrationViewModel.autoEkfMeasurementNoise.collectAsState()
+            val ekfMaxVelocity by calibrationViewModel.ekfMaxVelocity.collectAsState()
+            val particleCount by calibrationViewModel.particleCount.collectAsState()
+            val particleProcessNoise by calibrationViewModel.particleProcessNoise.collectAsState()
+            val particleResampleThreshold by calibrationViewModel.particleResampleThreshold.collectAsState()
+            val particleVelocityBound by calibrationViewModel.particleVelocityBound.collectAsState()
             val isCalibrating by calibrationViewModel.isCalibrating.collectAsState()
             val calibrationProgress by calibrationViewModel.calibrationProgress.collectAsState()
 
             CalibrationScreen(
                 onNavigateBack = { navController.popBackStack() },
+                onNavigateToWizard = { navController.navigate(Screen.CalibrationWizard.route) },
                 onStartScan = { calibrationViewModel.startScan() },
                 onStopScan = { calibrationViewModel.stopScan() },
+                isLiveTracking = isLiveTracking,
+                onToggleLiveTracking = { enabled ->
+                    if (enabled) calibrationViewModel.startLiveTracking() else calibrationViewModel.stopLiveTracking()
+                },
                 isScanning = isScanning,
                 scannedDevices = scannedDevices,
                 selectedDevice = selectedDevice,
                 onDeviceSelected = { calibrationViewModel.selectDevice(it) },
+                selectedMode = selectedMode,
+                onSelectedModeChanged = { mode -> calibrationViewModel.updateSelectedMode(mode) },
+                phoneLocation = phoneLocation,
+                baselineEstimate = baselineEstimate,
+                ekfEstimate = ekfEstimate,
+                particleEstimate = particleEstimate,
+                metrics = metrics,
+                compassBearing = compassBearing,
                 calibrationDistance = calibrationDistance,
                 onDistanceChanged = { calibrationViewModel.updateCalibrationDistance(it) },
                 kalmanProcessNoise = kalmanProcessNoise,
                 kalmanMeasurementNoise = kalmanMeasurementNoise,
+                autoRssiMeasurementNoise = autoRssiMeasurementNoise,
                 onKalmanProcessNoiseChanged = { calibrationViewModel.updateKalmanProcessNoise(it) },
                 onKalmanMeasurementNoiseChanged = { calibrationViewModel.updateKalmanMeasurementNoise(it) },
+                onAutoRssiMeasurementNoiseChanged = { enabled -> calibrationViewModel.updateAutoRssiMeasurementNoise(enabled) },
                 distanceRssiAt1m = distanceRssiAt1m,
                 distancePathLossExponent = distancePathLossExponent,
                 onDistanceRssiAt1mChanged = { calibrationViewModel.updateDistanceRssiAt1m(it) },
                 onDistancePathLossExponentChanged = { calibrationViewModel.updateDistancePathLossExponent(it) },
+                ekfProcessNoisePosition = ekfProcessNoisePosition,
+                ekfProcessNoiseVelocity = ekfProcessNoiseVelocity,
+                ekfMeasurementNoise = ekfMeasurementNoise,
+                autoEkfMeasurementNoise = autoEkfMeasurementNoise,
+                ekfMaxVelocity = ekfMaxVelocity,
+                onEkfProcessNoisePositionChanged = { calibrationViewModel.updateEkfProcessNoisePosition(it) },
+                onEkfProcessNoiseVelocityChanged = { calibrationViewModel.updateEkfProcessNoiseVelocity(it) },
+                onEkfMeasurementNoiseChanged = { calibrationViewModel.updateEkfMeasurementNoise(it) },
+                onAutoEkfMeasurementNoiseChanged = { enabled -> calibrationViewModel.updateAutoEkfMeasurementNoise(enabled) },
+                onEkfMaxVelocityChanged = { calibrationViewModel.updateEkfMaxVelocity(it) },
+                particleCount = particleCount,
+                particleProcessNoise = particleProcessNoise,
+                particleResampleThreshold = particleResampleThreshold,
+                particleVelocityBound = particleVelocityBound,
+                onParticleCountChanged = { calibrationViewModel.updateParticleCount(it) },
+                onParticleProcessNoiseChanged = { calibrationViewModel.updateParticleProcessNoise(it) },
+                onParticleResampleThresholdChanged = { calibrationViewModel.updateParticleResampleThreshold(it) },
+                onParticleVelocityBoundChanged = { calibrationViewModel.updateParticleVelocityBound(it) },
                 onCalibrate = { calibrationViewModel.calibrate() },
                 isCalibrating = isCalibrating,
                 calibrationProgress = calibrationProgress,
                 onResetToDefaults = { calibrationViewModel.resetToDefaults() }
+            )
+        }
+
+        composable(Screen.CalibrationWizard.route) { backStackEntry ->
+            val context = LocalContext.current
+            // Share the same ViewModel instance as the Calibration screen so device selection + live tracking carry over.
+            val parentEntry = remember(backStackEntry) { navController.getBackStackEntry(Screen.Calibration.route) }
+            val calibrationViewModel: CalibrationViewModel = viewModel(
+                viewModelStoreOwner = parentEntry,
+                factory = CalibrationViewModelFactory(context)
+            )
+
+            val selectedDevice by calibrationViewModel.selectedDevice.collectAsState()
+            val phoneLocation by calibrationViewModel.phoneLocation.collectAsState()
+            val baselineEstimate by calibrationViewModel.baselineEstimate.collectAsState()
+            val ekfEstimate by calibrationViewModel.ekfEstimate.collectAsState()
+            val particleEstimate by calibrationViewModel.particleEstimate.collectAsState()
+            val selectedMode by calibrationViewModel.selectedMode.collectAsState()
+
+            val isWizardRunning by calibrationViewModel.isWizardRunning.collectAsState()
+            val isWizardPaused by calibrationViewModel.isWizardPaused.collectAsState()
+            val wizardMode by calibrationViewModel.wizardMode.collectAsState()
+            val wizardTrialIndex by calibrationViewModel.wizardTrialIndex.collectAsState()
+            val wizardTrialCount by calibrationViewModel.wizardTrialCount.collectAsState()
+            val wizardStatus by calibrationViewModel.wizardStatus.collectAsState()
+            val wizardCurrentCandidateLabel by calibrationViewModel.wizardCurrentCandidateLabel.collectAsState()
+            val wizardBest by calibrationViewModel.wizardBest.collectAsState()
+            val wizardLast by calibrationViewModel.wizardLast.collectAsState()
+
+            val calibrationDistance by calibrationViewModel.calibrationDistance.collectAsState()
+            val kalmanProcessNoise by calibrationViewModel.kalmanProcessNoise.collectAsState()
+            val kalmanMeasurementNoise by calibrationViewModel.kalmanMeasurementNoise.collectAsState()
+            val autoRssiMeasurementNoise by calibrationViewModel.autoRssiMeasurementNoise.collectAsState()
+            val distanceRssiAt1m by calibrationViewModel.distanceRssiAt1m.collectAsState()
+            val distancePathLossExponent by calibrationViewModel.distancePathLossExponent.collectAsState()
+            val ekfProcessNoisePosition by calibrationViewModel.ekfProcessNoisePosition.collectAsState()
+            val ekfProcessNoiseVelocity by calibrationViewModel.ekfProcessNoiseVelocity.collectAsState()
+            val ekfMeasurementNoise by calibrationViewModel.ekfMeasurementNoise.collectAsState()
+            val autoEkfMeasurementNoise by calibrationViewModel.autoEkfMeasurementNoise.collectAsState()
+            val ekfMaxVelocity by calibrationViewModel.ekfMaxVelocity.collectAsState()
+            val particleCount by calibrationViewModel.particleCount.collectAsState()
+            val particleProcessNoise by calibrationViewModel.particleProcessNoise.collectAsState()
+            val particleResampleThreshold by calibrationViewModel.particleResampleThreshold.collectAsState()
+            val particleVelocityBound by calibrationViewModel.particleVelocityBound.collectAsState()
+
+            CalibrationWizardScreen(
+                onNavigateBack = { navController.popBackStack() },
+                compassBearing = compassBearing,
+                selectedDevice = selectedDevice,
+                phoneLocation = phoneLocation,
+                baselineEstimate = baselineEstimate,
+                ekfEstimate = ekfEstimate,
+                particleEstimate = particleEstimate,
+                selectedMode = selectedMode,
+                calibrationDistance = calibrationDistance,
+                isWizardRunning = isWizardRunning,
+                isWizardPaused = isWizardPaused,
+                wizardMode = wizardMode,
+                wizardTrialIndex = wizardTrialIndex,
+                wizardTrialCount = wizardTrialCount,
+                wizardStatus = wizardStatus,
+                wizardCurrentCandidateLabel = wizardCurrentCandidateLabel,
+                wizardBest = wizardBest,
+                wizardLast = wizardLast,
+                kalmanProcessNoise = kalmanProcessNoise,
+                kalmanMeasurementNoise = kalmanMeasurementNoise,
+                autoRssiMeasurementNoise = autoRssiMeasurementNoise,
+                distanceRssiAt1m = distanceRssiAt1m,
+                distancePathLossExponent = distancePathLossExponent,
+                ekfProcessNoisePosition = ekfProcessNoisePosition,
+                ekfProcessNoiseVelocity = ekfProcessNoiseVelocity,
+                ekfMeasurementNoise = ekfMeasurementNoise,
+                autoEkfMeasurementNoise = autoEkfMeasurementNoise,
+                ekfMaxVelocity = ekfMaxVelocity,
+                particleCount = particleCount,
+                particleProcessNoise = particleProcessNoise,
+                particleResampleThreshold = particleResampleThreshold,
+                particleVelocityBound = particleVelocityBound,
+                onStartWizard = { calibrationViewModel.startWizard(compassBearing) },
+                onPauseWizard = { paused -> calibrationViewModel.pauseWizard(paused) },
+                onStopWizard = { calibrationViewModel.stopWizard() }
             )
         }
     }

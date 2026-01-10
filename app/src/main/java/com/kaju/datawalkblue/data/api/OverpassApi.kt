@@ -34,8 +34,14 @@ class OverpassApi {
 
     private data class OverpassHttpResult(
         val code: Int,
-        val body: String?
+        val body: String?,
+        val retryAfterSeconds: Long? = null
     )
+
+    class RateLimitedException(
+        val retryAfterSeconds: Long? = null,
+        message: String
+    ) : Exception(message)
 
     private fun splitBoundingBox(boundingBox: BoundingBox): Pair<BoundingBox, BoundingBox> {
         val dLat = abs(boundingBox.maxLat - boundingBox.minLat)
@@ -82,7 +88,9 @@ class OverpassApi {
 
         client.newCall(request).execute().use { response ->
             val body = response.body?.string()
-            return OverpassHttpResult(code = response.code, body = body)
+            val retryAfterHeader = response.header("Retry-After")?.trim()
+            val retryAfterSeconds = retryAfterHeader?.toLongOrNull()
+            return OverpassHttpResult(code = response.code, body = body, retryAfterSeconds = retryAfterSeconds)
         }
     }
 
@@ -115,6 +123,20 @@ out body geom;
         Log.d(TAG, "Fetching map data for bbox: $bbox")
 
         val httpResult = executeQuery(query)
+        if (httpResult.code == 429) {
+            val retryAfter = httpResult.retryAfterSeconds
+            val hint = if (retryAfter != null && retryAfter > 0) {
+                "Please wait ~${retryAfter}s and try again."
+            } else {
+                "Please wait a bit and try again (rate limited)."
+            }
+            return Result.failure(
+                RateLimitedException(
+                    retryAfterSeconds = retryAfter,
+                    message = "Overpass API rate limit hit (HTTP 429). $hint"
+                )
+            )
+        }
         if (httpResult.code == 504) {
             if (splitDepth >= 2) {
                 return Result.failure(Exception("Bounding box contains too much data. Please reduce the area and try again."))
@@ -214,6 +236,20 @@ out count;
 """.trimIndent()
 
         val totalResult = executeQuery(query)
+        if (totalResult.code == 429) {
+            val retryAfter = totalResult.retryAfterSeconds
+            val hint = if (retryAfter != null && retryAfter > 0) {
+                "Please wait ~${retryAfter}s and try again."
+            } else {
+                "Please wait a bit and try again (rate limited)."
+            }
+            return Result.failure(
+                RateLimitedException(
+                    retryAfterSeconds = retryAfter,
+                    message = "Overpass API rate limit hit (HTTP 429). $hint"
+                )
+            )
+        }
         if (totalResult.code == 504) {
             if (splitDepth >= 2) {
                 return Result.failure(Exception("Bounding box contains too much data. Please reduce the area and try again."))
@@ -245,6 +281,20 @@ out count;
 
         val totalBody = totalResult.body ?: return Result.failure(Exception("Empty response"))
         val buildingResult = executeQuery(buildingQuery)
+        if (buildingResult.code == 429) {
+            val retryAfter = buildingResult.retryAfterSeconds
+            val hint = if (retryAfter != null && retryAfter > 0) {
+                "Please wait ~${retryAfter}s and try again."
+            } else {
+                "Please wait a bit and try again (rate limited)."
+            }
+            return Result.failure(
+                RateLimitedException(
+                    retryAfterSeconds = retryAfter,
+                    message = "Overpass API rate limit hit (HTTP 429). $hint"
+                )
+            )
+        }
         if (buildingResult.code !in 200..299) {
             return Result.failure(Exception("Building count request failed: ${buildingResult.code}"))
         }

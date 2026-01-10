@@ -8,7 +8,11 @@ class RssiKalmanFilter(
     private var errorCovariance: Double = 1.0
     private var initialized: Boolean = false
 
-    fun filter(measurement: Double): Double {
+    /**
+     * @param measurement RSSI measurement (dBm).
+     * @param measurementNoiseOverride Optional measurement noise (variance in dBm^2) to use for this update.
+     */
+    fun filter(measurement: Double, measurementNoiseOverride: Double? = null): Double {
         if (!initialized) {
             estimate = measurement
             initialized = true
@@ -16,7 +20,8 @@ class RssiKalmanFilter(
 
         errorCovariance += processNoise
 
-        val kalmanGain = errorCovariance / (errorCovariance + measurementNoise)
+        val r = measurementNoiseOverride ?: measurementNoise
+        val kalmanGain = errorCovariance / (errorCovariance + r)
         estimate += kalmanGain * (measurement - estimate)
         errorCovariance *= (1 - kalmanGain)
 

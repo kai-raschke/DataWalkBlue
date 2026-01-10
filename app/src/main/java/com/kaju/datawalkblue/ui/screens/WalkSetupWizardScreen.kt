@@ -268,6 +268,15 @@ fun WalkSetupWizardScreen(
                                             error = e.message ?: "Download failed",
                                             isLoading = false
                                         )
+                                        // Refresh tile plan so cached/missing tiles reflect partial progress.
+                                        val refreshedBbox = state.boundingBox
+                                        if (refreshedBbox != null && state.downloadMode != DownloadMode.SKIP) {
+                                            try {
+                                                val refreshedPlan = onPlanTiles(refreshedBbox)
+                                                state = state.copy(tilePlan = refreshedPlan)
+                                            } catch (_: Exception) {
+                                            }
+                                        }
                                     }
                                 )
                             }
@@ -415,7 +424,7 @@ private fun Step2BoundingBoxScreen(
     onNext: () -> Unit,
     onBack: () -> Unit
 ) {
-    val sizeOptions = listOf(500.0, 750.0, 1000.0, 1250.0)
+    val sizeOptions = listOf(500.0, 750.0, 1000.0)
     
     Column(
         modifier = Modifier
@@ -434,7 +443,7 @@ private fun Step2BoundingBoxScreen(
         Spacer(modifier = Modifier.height(8.dp))
         
         Text(
-            text = "Select the size of your walk area (max 2km x 2km)",
+            text = "Select the size of your walk area (max 1km × 1km)",
             style = MaterialTheme.typography.bodyMedium,
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -506,7 +515,6 @@ private fun Step2BoundingBoxScreen(
                     val metersPerPixel = 156543.03392 * cos(Math.toRadians(anchorLat)) / (1 shl previewZoom)
                     val boxSizePx = (latestBoxSizeMeters / metersPerPixel).toFloat()
 
-                    val cachedTiles = state.tilePlan?.cachedCoverage.orEmpty()
                     val tiles = state.tilePlan?.tiles.orEmpty()
 
                     fun bboxToRectPx(bbox: BoundingBox): Pair<Offset, Size>? {
@@ -541,17 +549,6 @@ private fun Step2BoundingBoxScreen(
                         val top = cy - hPx / 2f
 
                         return Offset(left, top) to Size(wPx, hPx)
-                    }
-
-                    // Cached coverage (stitched context)
-                    cachedTiles.forEach { bbox ->
-                        bboxToRectPx(bbox)?.let { (topLeft, rectSize) ->
-                            drawRect(
-                                color = Color(0xFF4CAF50).copy(alpha = 0.12f),
-                                topLeft = topLeft,
-                                size = rectSize
-                            )
-                        }
                     }
 
                     // Tile grid coverage for selected bbox (cached vs missing)
@@ -626,7 +623,6 @@ private fun Step2BoundingBoxScreen(
                             when {
                                 size < 1000 -> "${size.toInt()}m"
                                 size == 1000.0 -> "1km"
-                                size == 1250.0 -> "1.25km"
                                 else -> "${size.toInt()}m"
                             }
                         ) 
@@ -642,7 +638,6 @@ private fun Step2BoundingBoxScreen(
             text = when {
                 state.boxSizeMeters < 1000 -> "${state.boxSizeMeters.toInt()}m × ${state.boxSizeMeters.toInt()}m"
                 state.boxSizeMeters == 1000.0 -> "1km × 1km"
-                state.boxSizeMeters == 1250.0 -> "1.25km × 1.25km"
                 else -> "${state.boxSizeMeters.toInt()}m × ${state.boxSizeMeters.toInt()}m"
             },
             style = MaterialTheme.typography.titleMedium,
@@ -845,7 +840,6 @@ private fun Step3DownloadScreen(
                     val metersPerPixel = 156543.03392 * cos(Math.toRadians(centerLat)) / (1 shl previewZoom)
 
                     val tiles = state.tilePlan?.tiles.orEmpty()
-                    val cachedTiles = state.tilePlan?.cachedCoverage.orEmpty()
 
                     fun bboxToRectPx(b: BoundingBox): Pair<Offset, Size>? {
                         val metersPerDegLat = 111320.0
@@ -878,16 +872,6 @@ private fun Step3DownloadScreen(
                         val left = cx - wPx / 2f
                         val top = cy - hPx / 2f
                         return Offset(left, top) to Size(wPx, hPx)
-                    }
-
-                    cachedTiles.forEach { b ->
-                        bboxToRectPx(b)?.let { (topLeft, rectSize) ->
-                            drawRect(
-                                color = Color(0xFF4CAF50).copy(alpha = 0.12f),
-                                topLeft = topLeft,
-                                size = rectSize
-                            )
-                        }
                     }
 
                     tiles.forEach { tile ->
@@ -926,8 +910,7 @@ private fun Step3DownloadScreen(
                         when {
                             state.boxSizeMeters < 1000 -> "${state.boxSizeMeters.toInt()}m × ${state.boxSizeMeters.toInt()}m"
                             state.boxSizeMeters == 1000.0 -> "1km × 1km"
-                            state.boxSizeMeters == 1500.0 -> "1.5km × 1.5km"
-                            else -> "2km × 2km"
+                            else -> "${state.boxSizeMeters.toInt()}m × ${state.boxSizeMeters.toInt()}m"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold

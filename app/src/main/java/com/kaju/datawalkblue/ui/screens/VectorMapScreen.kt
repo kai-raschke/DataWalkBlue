@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -28,7 +29,12 @@ import com.kaju.datawalkblue.data.entity.LocationEntity
 import com.kaju.datawalkblue.data.model.DeviceLocation
 import com.kaju.datawalkblue.data.model.FeatureType
 import com.kaju.datawalkblue.data.model.WalkMapData
+import com.kaju.datawalkblue.ui.util.applyZoomPanGesture
 import com.kaju.datawalkblue.util.CollisionDetector
+import com.kaju.datawalkblue.util.EstimatorMode
+import com.kaju.datawalkblue.util.GeoUtils
+import kotlin.math.cos
+import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -37,16 +43,24 @@ fun VectorMapScreen(
     currentLocation: LocationEntity?,
     deviceLocations: List<DeviceLocation>,
     locationHistory: List<LocationEntity>,
+    estimatorMode: EstimatorMode = EstimatorMode.BASELINE,
+    onEstimatorModeChanged: (EstimatorMode) -> Unit = {},
+    compassBearing: Float = 0f,
     onNavigateBack: () -> Unit
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
+    var viewportCenter by remember { mutableStateOf(Offset.Zero) }
+    val minScale = 0.25f
+    val maxScale = 50f
     var showBuildings by remember { mutableStateOf(true) }
     var showStreets by remember { mutableStateOf(true) }
     var showDevices by remember { mutableStateOf(true) }
     var showPath by remember { mutableStateOf(true) }
     var keepScreenOn by remember { mutableStateOf(false) }
+    var showEstimatorMenu by remember { mutableStateOf(false) }
+    var selectedDeviceId by remember { mutableStateOf<String?>(null) }
 
     val view = LocalView.current
     DisposableEffect(keepScreenOn) {
@@ -73,6 +87,42 @@ fun VectorMapScreen(
                         offsetY = 0f
                     }) {
                         Icon(Icons.Default.CenterFocusStrong, contentDescription = "Reset View")
+                    }
+
+                    Box {
+                        IconButton(onClick = { showEstimatorMenu = true }) {
+                            Icon(Icons.Default.Tune, contentDescription = "Estimation mode")
+                        }
+
+                        DropdownMenu(
+                            expanded = showEstimatorMenu,
+                            onDismissRequest = { showEstimatorMenu = false }
+                        ) {
+                            EstimatorModeMenuItem(
+                                title = "Baseline (LS + Kalman)",
+                                selected = estimatorMode == EstimatorMode.BASELINE,
+                                onClick = {
+                                    onEstimatorModeChanged(EstimatorMode.BASELINE)
+                                    showEstimatorMenu = false
+                                }
+                            )
+                            EstimatorModeMenuItem(
+                                title = "EKF",
+                                selected = estimatorMode == EstimatorMode.EKF,
+                                onClick = {
+                                    onEstimatorModeChanged(EstimatorMode.EKF)
+                                    showEstimatorMenu = false
+                                }
+                            )
+                            EstimatorModeMenuItem(
+                                title = "Particle Filter",
+                                selected = estimatorMode == EstimatorMode.PARTICLE,
+                                onClick = {
+                                    onEstimatorModeChanged(EstimatorMode.PARTICLE)
+                                    showEstimatorMenu = false
+                                }
+                            )
+                        }
                     }
 
                     IconButton(onClick = { keepScreenOn = !keepScreenOn }) {
@@ -128,11 +178,22 @@ fun VectorMapScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(Color(0xFFF5F5DC))
+                            .onSizeChanged { viewportCenter = Offset(it.width / 2f, it.height / 2f) }
                             .pointerInput(Unit) {
-                                detectTransformGestures { _, pan, zoom, _ ->
-                                    scale = (scale * zoom).coerceIn(0.5f, 10f)
-                                    offsetX += pan.x
-                                    offsetY += pan.y
+                                detectTransformGestures { centroid, pan, zoom, _ ->
+                                    val (s, o) = applyZoomPanGesture(
+                                        oldScale = scale,
+                                        oldOffset = Offset(offsetX, offsetY),
+                                        centroid = centroid,
+                                        pan = pan,
+                                        zoom = zoom,
+                                        minScale = minScale,
+                                        maxScale = maxScale,
+                                        viewportCenter = viewportCenter
+                                    )
+                                    scale = s
+                                    offsetX = o.x
+                                    offsetY = o.y
                                 }
                             }
                     ) {
@@ -147,7 +208,11 @@ fun VectorMapScreen(
                             showBuildings = showBuildings,
                             showStreets = showStreets,
                             showDevices = showDevices,
-                            showPath = showPath
+                            showPath = showPath,
+                            compassBearing = compassBearing,
+                            selectedDeviceId = selectedDeviceId,
+                            onDeviceTap = { selectedDeviceId = it },
+                            onBackgroundTap = { selectedDeviceId = null }
                         )
 
                         Column(
@@ -156,7 +221,7 @@ fun VectorMapScreen(
                                 .padding(8.dp)
                         ) {
                             FloatingActionButton(
-                                onClick = { scale = (scale * 1.5f).coerceAtMost(10f) },
+                                onClick = { scale = (scale * 1.5f).coerceAtMost(maxScale) },
                                 modifier = Modifier.size(40.dp),
                                 containerColor = MaterialTheme.colorScheme.primaryContainer
                             ) {
@@ -164,7 +229,7 @@ fun VectorMapScreen(
                             }
                             Spacer(modifier = Modifier.height(8.dp))
                             FloatingActionButton(
-                                onClick = { scale = (scale / 1.5f).coerceAtLeast(0.5f) },
+                                onClick = { scale = (scale / 1.5f).coerceAtLeast(minScale) },
                                 modifier = Modifier.size(40.dp),
                                 containerColor = MaterialTheme.colorScheme.primaryContainer
                             ) {
@@ -198,6 +263,39 @@ fun VectorMapScreen(
                                     text = "${deviceLocations.size} devices",
                                     style = MaterialTheme.typography.labelSmall
                                 )
+                                selectedDeviceId?.let { id ->
+                                    val device = deviceLocations.firstOrNull { it.hashedId == id }
+                                    val loc = currentLocation
+                                    if (device != null && loc != null) {
+                                        val bearingToDevice = GeoUtils.bearingDegrees(
+                                            loc.latitude, loc.longitude,
+                                            device.lat, device.lon
+                                        )
+                                        val distMeters = GeoUtils.distanceMeters(
+                                            loc.latitude, loc.longitude,
+                                            device.lat, device.lon
+                                        )
+
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        HorizontalDivider()
+                                        Spacer(modifier = Modifier.height(6.dp))
+
+                                        Text(
+                                            text = "Selected: ${id.take(10)}…",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                        Text(
+                                            text = String.format("Bearing: %.0f°  Distance: %.1fm", bearingToDevice, distMeters),
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                        device.confidence?.let { c ->
+                                            Text(
+                                                text = String.format("Confidence: %.0f%%", (c * 100.0)),
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -254,6 +352,21 @@ fun VectorMapScreen(
 }
 
 @Composable
+private fun EstimatorModeMenuItem(
+    title: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    DropdownMenuItem(
+        text = { Text(title) },
+        onClick = onClick,
+        leadingIcon = if (selected) {
+            { Icon(Icons.Default.Check, contentDescription = null) }
+        } else null
+    )
+}
+
+@Composable
 fun VectorMapCanvas(
     mapData: WalkMapData,
     currentLocation: LocationEntity?,
@@ -266,6 +379,7 @@ fun VectorMapCanvas(
     showStreets: Boolean,
     showDevices: Boolean,
     showPath: Boolean,
+    compassBearing: Float = 0f,
     selectedDeviceId: String? = null,
     highlightPath: List<CollisionDetector.Point>? = null,
     highlightPathSecondary: List<CollisionDetector.Point>? = null,
@@ -320,13 +434,13 @@ fun VectorMapCanvas(
                     fun toScreenX(lon: Double): Float {
                         val metersFromCenter = (lon - centerLon) * metersPerDegLon
                         val baseX = size.width / 2f + (metersFromCenter * pixelsPerMeter).toFloat()
-                        return (baseX + offsetX) * scale + size.width * (1 - scale) / 2
+                        return (baseX - size.width / 2f) * scale + size.width / 2f + offsetX
                     }
 
                     fun toScreenY(lat: Double): Float {
                         val metersFromCenter = (lat - centerLat) * metersPerDegLat
                         val baseY = size.height / 2f - (metersFromCenter * pixelsPerMeter).toFloat()
-                        return (baseY + offsetY) * scale + size.height * (1 - scale) / 2
+                        return (baseY - size.height / 2f) * scale + size.height / 2f + offsetY
                     }
 
                     val threshold = 20f
@@ -376,13 +490,13 @@ fun VectorMapCanvas(
         fun toScreenX(lon: Double): Float {
             val metersFromCenter = (lon - centerLon) * metersPerDegLon
             val baseX = size.width / 2f + (metersFromCenter * pixelsPerMeter).toFloat()
-            return (baseX + offsetX) * scale + size.width * (1 - scale) / 2
+            return (baseX - size.width / 2f) * scale + size.width / 2f + offsetX
         }
 
         fun toScreenY(lat: Double): Float {
             val metersFromCenter = (lat - centerLat) * metersPerDegLat
             val baseY = size.height / 2f - (metersFromCenter * pixelsPerMeter).toFloat()
-            return (baseY + offsetY) * scale + size.height * (1 - scale) / 2
+            return (baseY - size.height / 2f) * scale + size.height / 2f + offsetY
         }
 
         if (showStreets) {
@@ -400,8 +514,8 @@ fun VectorMapCanvas(
                     }
                 }
                 
-                drawPath(path, streetColor, style = Stroke(width = 6f * scale))
-                drawPath(path, streetStrokeColor, style = Stroke(width = 2f * scale))
+                drawPath(path, streetColor, style = Stroke(width = 6f))
+                drawPath(path, streetStrokeColor, style = Stroke(width = 2f))
             }
         }
 
@@ -422,7 +536,7 @@ fun VectorMapCanvas(
                 path.close()
                 
                 drawPath(path, buildingColor, style = Fill)
-                drawPath(path, buildingStrokeColor, style = Stroke(width = 1f * scale))
+                drawPath(path, buildingStrokeColor, style = Stroke(width = 1f))
             }
         }
 
@@ -432,18 +546,18 @@ fun VectorMapCanvas(
                 val y = toScreenY(device.lat)
 
                 if (device.isBeyondMaxDistance) {
-                    val radius = 8f * scale
+                    val radius = 8f
                     drawCircle(
                         color = farDeviceColor.copy(alpha = 0.10f),
-                        radius = radius + 4f * scale,
+                        radius = radius + 4f,
                         center = Offset(x, y)
                     )
                     if (selectedDeviceId != null && device.hashedId == selectedDeviceId) {
                         drawCircle(
                             color = Color(0xFFE91E63).copy(alpha = 0.7f),
-                            radius = radius + 8f * scale,
+                            radius = radius + 8f,
                             center = Offset(x, y),
-                            style = Stroke(width = 3f * scale)
+                            style = Stroke(width = 3f)
                         )
                     }
                     drawCircle(
@@ -451,9 +565,9 @@ fun VectorMapCanvas(
                         radius = radius,
                         center = Offset(x, y),
                         style = Stroke(
-                            width = 2f * scale,
+                            width = 2f,
                             pathEffect = PathEffect.dashPathEffect(
-                                floatArrayOf(8f * scale, 6f * scale),
+                                floatArrayOf(8f, 6f),
                                 0f
                             )
                         )
@@ -461,25 +575,25 @@ fun VectorMapCanvas(
                     if (device.isUwbSupported) {
                         drawCircle(
                             color = Color.Red,
-                            radius = 3f * scale,
+                            radius = 3f,
                             center = Offset(x, y)
                         )
                     }
                 } else {
                     val color = if (device.detectionCount > 1) multiDeviceColor else singleDeviceColor
-                    val radius = if (device.detectionCount > 1) 8f * scale else 6f * scale
+                    val radius = if (device.detectionCount > 1) 8f else 6f
 
                     drawCircle(
                         color = color.copy(alpha = 0.3f),
-                        radius = radius + 4f * scale,
+                        radius = radius + 4f,
                         center = Offset(x, y)
                     )
                     if (selectedDeviceId != null && device.hashedId == selectedDeviceId) {
                         drawCircle(
                             color = Color(0xFFE91E63).copy(alpha = 0.7f),
-                            radius = radius + 8f * scale,
+                            radius = radius + 8f,
                             center = Offset(x, y),
-                            style = Stroke(width = 3f * scale)
+                            style = Stroke(width = 3f)
                         )
                     }
                     drawCircle(
@@ -490,7 +604,7 @@ fun VectorMapCanvas(
                     if (device.isUwbSupported) {
                         drawCircle(
                             color = Color.Red,
-                            radius = 3f * scale,
+                            radius = 3f,
                             center = Offset(x, y)
                         )
                     }
@@ -509,7 +623,7 @@ fun VectorMapCanvas(
                     walkPath.lineTo(x, y)
                 }
             }
-            drawPath(walkPath, pathColor, style = Stroke(width = 3f * scale))
+            drawPath(walkPath, pathColor, style = Stroke(width = 3f))
         }
 
         if (highlightPathSecondary != null && highlightPathSecondary.size >= 2) {
@@ -527,9 +641,9 @@ fun VectorMapCanvas(
                 highlightSecondary,
                 Color(0xFFE91E63).copy(alpha = 0.9f),
                 style = Stroke(
-                    width = 3.5f * scale,
+                    width = 3.5f,
                     pathEffect = PathEffect.dashPathEffect(
-                        floatArrayOf(10f * scale, 8f * scale),
+                        floatArrayOf(10f, 8f),
                         0f
                     )
                 )
@@ -547,7 +661,7 @@ fun VectorMapCanvas(
                     highlight.lineTo(x, y)
                 }
             }
-            drawPath(highlight, Color(0xFFE91E63), style = Stroke(width = 4f * scale))
+            drawPath(highlight, Color(0xFFE91E63), style = Stroke(width = 4f))
         }
 
         currentLocation?.let { loc ->
@@ -556,19 +670,74 @@ fun VectorMapCanvas(
             
             drawCircle(
                 color = currentLocationColor.copy(alpha = 0.3f),
-                radius = 20f * scale,
+                radius = 20f,
                 center = Offset(x, y)
             )
             drawCircle(
                 color = currentLocationColor,
-                radius = 10f * scale,
+                radius = 10f,
                 center = Offset(x, y)
             )
             drawCircle(
                 color = Color.White,
-                radius = 5f * scale,
+                radius = 5f,
                 center = Offset(x, y)
             )
+
+            // Phone heading arrow
+            val arrowLength = 35f
+            val rad = Math.toRadians(compassBearing.toDouble() - 90.0)
+            val endX = x + arrowLength * cos(rad).toFloat()
+            val endY = y + arrowLength * sin(rad).toFloat()
+            drawLine(
+                color = Color.Red,
+                start = Offset(x, y),
+                end = Offset(endX, endY),
+                strokeWidth = 3f
+            )
+        }
+
+        // Bearing-to-device visualization for selected device
+        if (selectedDeviceId != null && currentLocation != null) {
+            val selected = deviceLocations.firstOrNull { it.hashedId == selectedDeviceId }
+            if (selected != null) {
+                val sx = toScreenX(selected.lon)
+                val sy = toScreenY(selected.lat)
+                val ux = toScreenX(currentLocation.longitude)
+                val uy = toScreenY(currentLocation.latitude)
+
+                val alpha = selected.confidence?.coerceIn(0.15, 1.0)?.toFloat() ?: 0.6f
+                drawLine(
+                    color = Color(0xFFE91E63).copy(alpha = alpha),
+                    start = Offset(ux, uy),
+                    end = Offset(sx, sy),
+                    strokeWidth = 3.5f
+                )
+
+                // small arrow head
+                val dx = sx - ux
+                val dy = sy - uy
+                val len = kotlin.math.sqrt((dx * dx + dy * dy).toDouble()).toFloat().coerceAtLeast(1f)
+                val ndx = dx / len
+                val ndy = dy / len
+                val head = 10f
+                val leftX = sx - ndx * head - ndy * head * 0.6f
+                val leftY = sy - ndy * head + ndx * head * 0.6f
+                val rightX = sx - ndx * head + ndy * head * 0.6f
+                val rightY = sy - ndy * head - ndx * head * 0.6f
+                drawLine(
+                    color = Color(0xFFE91E63).copy(alpha = alpha),
+                    start = Offset(sx, sy),
+                    end = Offset(leftX, leftY),
+                    strokeWidth = 3f
+                )
+                drawLine(
+                    color = Color(0xFFE91E63).copy(alpha = alpha),
+                    start = Offset(sx, sy),
+                    end = Offset(rightX, rightY),
+                    strokeWidth = 3f
+                )
+            }
         }
     }
 }

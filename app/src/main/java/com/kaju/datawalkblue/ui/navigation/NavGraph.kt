@@ -13,4 +13,5 @@ sealed class Screen(val route: String) {
     }
     object Settings : Screen("settings")
     object Calibration : Screen("calibration")
+    object CalibrationWizard : Screen("calibration_wizard")
 }

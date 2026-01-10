@@ -16,9 +16,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.kaju.datawalkblue.data.entity.LocationEntity
+import com.kaju.datawalkblue.ui.util.applyZoomPanGesture
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -32,6 +34,9 @@ fun MapScreen(
     var scale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
+    var viewportCenter by remember { mutableStateOf(Offset.Zero) }
+    val minScale = 0.25f
+    val maxScale = 50f
 
     Scaffold(
         topBar = {
@@ -142,11 +147,22 @@ fun MapScreen(
                         .fillMaxSize()
                         .padding(16.dp)
                         .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .onSizeChanged { viewportCenter = Offset(it.width / 2f, it.height / 2f) }
                         .pointerInput(Unit) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                scale = (scale * zoom).coerceIn(0.5f, 5f)
-                                offsetX += pan.x
-                                offsetY += pan.y
+                            detectTransformGestures { centroid, pan, zoom, _ ->
+                                val (s, o) = applyZoomPanGesture(
+                                    oldScale = scale,
+                                    oldOffset = Offset(offsetX, offsetY),
+                                    centroid = centroid,
+                                    pan = pan,
+                                    zoom = zoom,
+                                    minScale = minScale,
+                                    maxScale = maxScale,
+                                    viewportCenter = viewportCenter
+                                )
+                                scale = s
+                                offsetX = o.x
+                                offsetY = o.y
                             }
                         }
                 ) {
@@ -164,7 +180,7 @@ fun MapScreen(
                             .padding(8.dp)
                     ) {
                         FloatingActionButton(
-                            onClick = { scale = (scale * 1.5f).coerceAtMost(5f) },
+                            onClick = { scale = (scale * 1.5f).coerceAtMost(maxScale) },
                             modifier = Modifier.size(40.dp),
                             containerColor = MaterialTheme.colorScheme.primaryContainer
                         ) {
@@ -172,7 +188,7 @@ fun MapScreen(
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         FloatingActionButton(
-                            onClick = { scale = (scale / 1.5f).coerceAtLeast(0.5f) },
+                            onClick = { scale = (scale / 1.5f).coerceAtLeast(minScale) },
                             modifier = Modifier.size(40.dp),
                             containerColor = MaterialTheme.colorScheme.primaryContainer
                         ) {
@@ -222,15 +238,19 @@ private fun PathCanvas(
         val padding = 50f
         val availableWidth = size.width - padding * 2
         val availableHeight = size.height - padding * 2
+        val cx = size.width / 2f
+        val cy = size.height / 2f
 
         fun toScreenX(lon: Double): Float {
             val normalized = ((lon - minLon) / lonRange).toFloat()
-            return (padding + normalized * availableWidth + offsetX) * scale + size.width * (1 - scale) / 2
+            val base = padding + normalized * availableWidth
+            return (base - cx) * scale + cx + offsetX
         }
 
         fun toScreenY(lat: Double): Float {
             val normalized = ((maxLat - lat) / latRange).toFloat()
-            return (padding + normalized * availableHeight + offsetY) * scale + size.height * (1 - scale) / 2
+            val base = padding + normalized * availableHeight
+            return (base - cy) * scale + cy + offsetY
         }
 
         val path = Path()
@@ -248,7 +268,7 @@ private fun PathCanvas(
         drawPath(
             path = path,
             color = pathColor,
-            style = Stroke(width = 3f * scale)
+            style = Stroke(width = 3f)
         )
 
         locations.forEachIndexed { index, location ->
@@ -261,8 +281,8 @@ private fun PathCanvas(
                 else -> pathColor.copy(alpha = 0.5f)
             }
             val radius = when (index) {
-                0, locations.lastIndex -> 8f * scale
-                else -> 3f * scale
+                0, locations.lastIndex -> 8f
+                else -> 3f
             }
             
             drawCircle(
@@ -278,17 +298,17 @@ private fun PathCanvas(
 
             drawCircle(
                 color = currentColor.copy(alpha = 0.3f),
-                radius = 20f * scale,
+                radius = 20f,
                 center = Offset(x, y)
             )
             drawCircle(
                 color = currentColor,
-                radius = 10f * scale,
+                radius = 10f,
                 center = Offset(x, y)
             )
 
             loc.bearing?.let { bearing ->
-                val arrowLength = 25f * scale
+                val arrowLength = 25f
                 val rad = Math.toRadians(bearing.toDouble() - 90)
                 val endX = x + arrowLength * cos(rad).toFloat()
                 val endY = y + arrowLength * sin(rad).toFloat()
@@ -297,7 +317,7 @@ private fun PathCanvas(
                     color = currentColor,
                     start = Offset(x, y),
                     end = Offset(endX, endY),
-                    strokeWidth = 3f * scale
+                    strokeWidth = 3f
                 )
             }
         }
